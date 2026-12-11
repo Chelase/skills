@@ -39,6 +39,13 @@ from search import (
 
 DEFAULT_MODEL = "gpt-image-2-5-flare"
 
+# Some OpenAI-compatible gateways sit behind Cloudflare and reject urllib's
+# default UA with "error code: 1010". Send a browser UA on every request.
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 CATEGORY_DEFAULT_STYLE_IDS = {
     "3d": "blender-render",
     "digital": "cyberpunk",
@@ -74,7 +81,74 @@ def load_config() -> dict:
             "Missing API key. Set IMAGE_CRAFT_API_KEY or add api_key to private_config.json."
         )
 
-    return {"base_url": base_url.rstrip("/"), "api_key": api_key, "model": model}
+    return {
+        "base_url": base_url.rstrip("/"),
+        "api_key": api_key,
+        "model": model,
+        "model_aliases": config.get("model_aliases") or {},
+    }
+
+
+def resolve_model(model: str, config: dict) -> str:
+    """Map the skill's canonical model names onto a gateway's own ids.
+
+    Gateways differ on punctuation (`gpt-image-2-5-flare` vs `gpt-image-2.5-flare`),
+    so `private_config.json` may carry a `model_aliases` map. Unknown ids pass through.
+    """
+    aliases = config.get("model_aliases") or {}
+    return aliases.get(model, model)
+
+
+GEMINI_HOST = "generativelanguage.googleapis.com"
+
+
+def gemini_post(config: dict, model: str, prompt: str, api_key: str,
+                size: str | None = None, inline_images: list[str] | None = None) -> dict:
+    """Google Gemini 原生端点：{base}/models/{model}:generateContent。"""
+    parts: list[dict] = []
+    if inline_images:
+        for data_url in inline_images:
+            head, _, b64 = data_url.partition(",")
+            parts.append({"inlineData": {"mimeType": head[5:head.find(";")], "data": b64}})
+    parts.append({"text": prompt})
+    gen_cfg: dict = {"responseModalities": ["IMAGE"]}
+    if size:
+        w, _, h = size.partition("x")
+        if w.isdigit() and h.isdigit():
+            allowed = ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1",
+                       "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"]
+            target = int(w) / int(h)
+            best = min(allowed, key=lambda r: abs(int(r.split(":")[0]) / int(r.split(":")[1]) - target))
+            gen_cfg["imageConfig"] = {"aspectRatio": best}
+    url = f"{config['base_url'].rstrip('/')}/models/{model}:generateContent"
+    data = json.dumps({"contents": [{"parts": parts}], "generationConfig": gen_cfg},
+                      ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+            "User-Agent": DEFAULT_USER_AGENT,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as response:
+            body = response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        raise SystemExit(f"API request failed with HTTP {exc.code}: {error_body}") from exc
+    except urllib.error.URLError as exc:
+        raise SystemExit(f"API request failed: {exc}") from exc
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"API returned non-JSON response: {body[:500]}") from exc
+
+
+def is_gemini(config: dict) -> bool:
+    return GEMINI_HOST in config.get("base_url", "")
 
 
 def post_json(url: str, payload: dict, api_key: str) -> dict:
@@ -85,6 +159,8 @@ def post_json(url: str, payload: dict, api_key: str) -> dict:
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": DEFAULT_USER_AGENT,
         },
         method="POST",
     )
@@ -112,6 +188,13 @@ def image_data_url(path: Path) -> str:
 
 def extract_image_b64(response: dict) -> tuple[str, str | None]:
     data = response.get("data")
+    # Gemini 原生响应：candidates[].content.parts[].inlineData.data
+    candidates = response.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        for part in candidates[0].get("content", {}).get("parts", []):
+            inline = part.get("inlineData") or part.get("inline_data")
+            if inline and inline.get("data"):
+                return inline["data"], None
     if isinstance(data, list) and data:
         first = data[0]
         if isinstance(first, dict):
@@ -150,7 +233,7 @@ def extract_image_b64(response: dict) -> tuple[str, str | None]:
 def _download_image_url(url: str) -> str:
     """Download an image from a URL and return its base64-encoded content."""
     try:
-        req = urllib.request.Request(url)
+        req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
         with urllib.request.urlopen(req, timeout=60) as resp:
             body = resp.read()
     except (urllib.error.HTTPError, urllib.error.URLError) as exc:
@@ -721,7 +804,7 @@ def build_batch_plan(args: argparse.Namespace) -> dict:
 
 def generate(args: argparse.Namespace) -> None:
     config = load_config()
-    model = args.model or config["model"]
+    model = resolve_model(args.model or config["model"], config)
 
     enhanced_prompt, negative_prompt, style, style_mix = prepare_prompt(args)
     _, template, color = apply_template_and_color(args)
@@ -767,11 +850,15 @@ def generate(args: argparse.Namespace) -> None:
         payload_json=payload_json,
     )
 
-    response = post_json(
-        f"{config['base_url']}{endpoint}",
-        payload,
-        config["api_key"],
-    )
+    if is_gemini(config):
+        response = gemini_post(config, model, payload.get("prompt", ""),
+                               config["api_key"], size=args.size)
+    else:
+        response = post_json(
+            f"{config['base_url']}{endpoint}",
+            payload,
+            config["api_key"],
+        )
     image_b64, revised_prompt = extract_image_b64(response)
     save_image(image_b64, args.output)
 
@@ -819,7 +906,7 @@ def batch(args: argparse.Namespace) -> None:
         return
 
     config = load_config()
-    model = args.model or config["model"]
+    model = resolve_model(args.model or config["model"], config)
     for variant in plan["variants"]:
         payload, endpoint = build_api_payload(
             "images-generations",
@@ -827,11 +914,14 @@ def batch(args: argparse.Namespace) -> None:
             enhanced_prompt=variant["enhanced_prompt"],
             negative_prompt=variant["negative_prompt"] or None,
         )
-        response = post_json(
-            f"{config['base_url']}{endpoint}",
-            payload,
-            config["api_key"],
-        )
+        if is_gemini(config):
+            response = gemini_post(config, model, payload.get("prompt", ""), config["api_key"])
+        else:
+            response = post_json(
+                f"{config['base_url']}{endpoint}",
+                payload,
+                config["api_key"],
+            )
         image_b64, revised_prompt = extract_image_b64(response)
         save_image(image_b64, Path(variant["output"]))
         variant["model"] = model
@@ -847,7 +937,7 @@ def batch(args: argparse.Namespace) -> None:
 
 def transform(args: argparse.Namespace) -> None:
     config = load_config()
-    model = args.model or config["model"]
+    model = resolve_model(args.model or config["model"], config)
 
     enhanced_prompt, negative_prompt, style, style_mix = prepare_prompt(args)
     _, template, color = apply_template_and_color(args)
@@ -887,11 +977,18 @@ def transform(args: argparse.Namespace) -> None:
         payload_json=payload_json,
     )
 
-    response = post_json(
-        f"{config['base_url']}{endpoint}",
-        payload,
-        config["api_key"],
-    )
+    if is_gemini(config):
+        response = gemini_post(
+            config, model, enhanced_prompt, config["api_key"],
+            size=args.size,
+            inline_images=[image_data_url(args.input)] if getattr(args, "input", None) else None,
+        )
+    else:
+        response = post_json(
+            f"{config['base_url']}{endpoint}",
+            payload,
+            config["api_key"],
+        )
     image_b64, revised_prompt = extract_image_b64(response)
     save_image(image_b64, args.output)
 
@@ -1140,6 +1237,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    # Windows consoles default to GBK; keep Chinese output in the JSON result readable.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = build_parser()
     args = parser.parse_args()
     args.func(args)
