@@ -37,5 +37,11 @@ venv/
 **/url-t-markdown/
 **/.baoyu-skills/
 
+# Skill run artifacts (scan/clean reports)
+skills/windows-c-drive-cleaner/clean-dryrun-*.md
+skills/windows-c-drive-cleaner/clean-report*.md
+skills/windows-c-drive-cleaner/scan-plan.json
+skills/windows-c-drive-cleaner/scan-report.md
+
 # OS
 Thumbs.db
